@@ -11,3 +11,6 @@ wheels/
 
 # Ignore PNG files
 *.png
+qrcode_results.db
+taobao_objid_images.csv
+.env

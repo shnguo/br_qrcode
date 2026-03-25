@@ -5,5 +5,10 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "duckdb>=1.5.1",
+    "miniopy-async>=1.21",
     "opencv-contrib-python>=4.13.0.92",
+    "pandas>=3.0.1",
+    "python-dotenv>=1.2.2",
+    "rich>=13.0.0",
 ]
