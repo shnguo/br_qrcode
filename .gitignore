@@ -14,3 +14,4 @@ wheels/
 qrcode_results.db
 taobao_objid_images.csv
 .env
+data_source/

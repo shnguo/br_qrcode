@@ -128,8 +128,9 @@ async def main():
         secure=False,
     )
 
-    df = pd.read_csv("taobao_objid_images.csv")
-    logger.info("Loaded %d rows from CSV", len(df))
+    csv_files = [os.path.join("data_source", f) for f in os.listdir("data_source") if f.endswith(".csv")]
+    df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
+    logger.info("Loaded %d rows from %d CSV files", len(df), len(csv_files))
 
     work_items = []
     for _, row in df.iterrows():
