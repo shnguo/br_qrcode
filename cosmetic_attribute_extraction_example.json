@@ -1,0 +1,109 @@
+{
+  "_comment": "示例文件：展示三种典型场景下的 LLM 输出格式",
+
+  "examples": [
+
+    {
+      "_scenario": "场景一：Tiffany 香水瓶（图片仅拍到玻璃瓶身，无外包装盒）",
+      "image_id": "1748-Tiffany倾心女士淡香水_瓶子喷头-6-A",
+      "outer_packaging": {
+        "present": "not_visible",
+        "primary_material": "not_visible",
+        "surface_finish": "not_visible",
+        "confidence": "low",
+        "notes": "本张图片仅拍摄瓶身，未包含外包装盒信息。"
+      },
+      "product_container": {
+        "container_type": "spray_bottle",
+        "primary_material": "glass",
+        "surface_finish": "mirror",
+        "secondary_material": "metal",
+        "confidence": "high",
+        "notes": "瓶身为高透明度玻璃，强镜面反光；喷头部分为金属材质。"
+      },
+      "product_content": {
+        "texture_type": "liquid",
+        "color_visible": "partial",
+        "confidence": "medium"
+      },
+      "extraction_meta": {
+        "image_usable": true,
+        "overall_confidence": "medium",
+        "information_gaps": [
+          "outer_packaging.present",
+          "outer_packaging.primary_material",
+          "outer_packaging.surface_finish"
+        ],
+        "model_notes": "外包装信息需另行拍摄包含包装盒的图片方可提取。"
+      }
+    },
+
+    {
+      "_scenario": "场景二：彩棠气垫粉底液（哑光金属粉盒，外盒纸质）",
+      "image_id": "0181-彩棠气垫粉底液_正面全景",
+      "outer_packaging": {
+        "present": "yes",
+        "primary_material": "paper_cardboard",
+        "surface_finish": "matte",
+        "confidence": "high",
+        "notes": "外盒为哑光纸板，带品牌印刷图案。"
+      },
+      "product_container": {
+        "container_type": "cushion_case",
+        "primary_material": "metal",
+        "surface_finish": "matte",
+        "secondary_material": "plastic",
+        "confidence": "high",
+        "notes": "粉盒主体为铝制哑光饰面，内层镜面盖板为塑料。"
+      },
+      "product_content": {
+        "texture_type": "cushion_soaked",
+        "color_visible": "no",
+        "confidence": "high"
+      },
+      "extraction_meta": {
+        "image_usable": true,
+        "overall_confidence": "high",
+        "information_gaps": [],
+        "model_notes": null
+      }
+    },
+
+    {
+      "_scenario": "场景三：图片严重模糊，主要属性均无法提取",
+      "image_id": "unknown_product_blurry_001",
+      "outer_packaging": {
+        "present": "not_visible",
+        "primary_material": "not_visible",
+        "surface_finish": "not_visible",
+        "confidence": "low"
+      },
+      "product_container": {
+        "container_type": "not_visible",
+        "primary_material": "not_visible",
+        "surface_finish": "not_visible",
+        "confidence": "low"
+      },
+      "product_content": {
+        "texture_type": "not_visible",
+        "color_visible": "no",
+        "confidence": "low"
+      },
+      "extraction_meta": {
+        "image_usable": false,
+        "overall_confidence": "low",
+        "information_gaps": [
+          "outer_packaging.present",
+          "outer_packaging.primary_material",
+          "outer_packaging.surface_finish",
+          "product_container.primary_material",
+          "product_container.surface_finish",
+          "product_container.container_type",
+          "product_content.texture_type"
+        ],
+        "model_notes": "图片严重虚焦，建议重新拍摄后重新提取。"
+      }
+    }
+
+  ]
+}

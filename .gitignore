@@ -15,3 +15,6 @@ qrcode_results.db
 taobao_objid_images.csv
 .env
 data_source/
+.tokensave/
+vlm_results.db
+vlm_results.db.wal

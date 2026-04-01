@@ -1,36 +1,53 @@
 # br-qrcode
 
-Batch QR code detection pipeline for product images stored in MinIO.
+Batch QR code detection and VLM cosmetic attribute extraction pipeline for product images stored in MinIO.
 
 ## What it does
 
-Reads a CSV of Taobao product IDs and image paths, downloads each image from MinIO, runs QR code detection (WeChat QRCode detector via OpenCV), and stores results in a local DuckDB database. Supports resume — already-processed images are skipped on restart.
+1. **QR Code Detection**: Reads CSVs of product IDs and image paths, downloads each image from MinIO, runs QR code detection (WeChat QRCode detector via OpenCV), and stores results in DuckDB.
+2. **VLM Attribute Extraction**: Sends product images to VLM endpoints (Qwen3-VL via vLLM) for structured cosmetic attribute extraction (packaging, container, content analysis) with guided JSON output.
+3. **Gradio Web UI** (`app.py`): Interactive single-image analysis combining QR detection and VLM extraction.
+
+All pipelines support resume — already-processed images are skipped on restart.
 
 ## Architecture
 
-Single-file async pipeline (`main.py`):
+### QR Code Pipeline (`main.py` default mode)
 
-1. **Input**: `taobao_objid_images.csv` — columns: `obj_id`, `detail_url`, `img_path_list` (semicolon-separated image paths)
-2. **Storage**: MinIO (`cosmetics-data` bucket) for images, DuckDB (`qrcode_results.db`) for results
-3. **Concurrency**: `asyncio` event loop with `asyncio.Semaphore(MAX_WORKERS)` for concurrency control
-4. **I/O**: `miniopy-async` (async MinIO client over aiohttp)
-5. **CPU-bound detection**: Offloaded to threads via `asyncio.to_thread()` with per-thread `WeChatQRCode` detectors (`threading.local()`)
-6. **Timeouts**: Fetch timeout (3s), detect timeout (10s), outer safety-net timeout (10s)
-7. **Image preprocessing**: Large images resized to max 1536px before detection to prevent hangs
-8. **Batch writes**: Results flushed to DuckDB every 500 rows
+Async pipeline: CSV → MinIO fetch → QR detection (threaded) → DuckDB
+
+### VLM Pipeline (`main.py vlm`)
+
+Two-stage async pipeline with decoupled I/O and inference:
+
+1. **Fetch stage**: Images fetched from MinIO and base64-encoded (with resize to max 1536px), throttled by `fetch_semaphore` (`MAX_WORKERS=16`)
+2. **VLM stage**: Prepared images sent to VLM endpoints, throttled by `vlm_semaphore` (`MAX_VLM_WORKERS=8`)
+3. **Load balancing**: `VLMLoadBalancer` routes requests to the least-busy VLM endpoint (least-connections, not round-robin)
+4. **Output**: Structured JSON results stored in DuckDB (`vlm_results.db`)
+
+### Gradio App (`app.py`)
+
+Single-image web UI. Round-robin across VLM endpoints. Uses synchronous OpenAI client.
 
 ## Key files
 
 ```
-main.py                    # Entire pipeline
-models/                    # WeChatQRCode model files (prototxt + caffemodel)
-  detect.prototxt
-  detect.caffemodel
-  sr.prototxt
-  sr.caffemodel
-taobao_objid_images.csv    # Input data
-qrcode_results.db          # DuckDB output (auto-created)
-.env                       # MinIO credentials (MINIO_ADDRESS, MINIO_ACCESSKEY, MINIO_SECRETKEY)
+main.py                                     # Batch pipelines (QR + VLM)
+app.py                                      # Gradio web UI
+core/
+  config.py                                 # All configuration (env vars, constants)
+  data.py                                   # MinIO client, CSV loading
+  qrcode.py                                 # WeChat QR detector (thread-safe)
+  vlm.py                                    # Image encoding (with resize), prompt building, response parsing
+models/                                     # WeChatQRCode model files
+  detect.prototxt / detect.caffemodel
+  sr.prototxt / sr.caffemodel
+data_source/                                # Input CSVs (multiple files supported)
+cosmetic_attribute_extraction_schema.json   # VLM output JSON schema
+cosmetic_attribute_extraction_example.json  # VLM few-shot examples
+qrcode_results.db                           # QR detection output (auto-created)
+vlm_results.db                              # VLM extraction output (auto-created)
+.env                                        # Credentials and config
 ```
 
 ## Environment variables
@@ -40,29 +57,55 @@ qrcode_results.db          # DuckDB output (auto-created)
 | `MINIO_ADDRESS` | (required) | MinIO endpoint (http:// prefix stripped automatically) |
 | `MINIO_ACCESSKEY` | (required) | MinIO access key |
 | `MINIO_SECRETKEY` | (required) | MinIO secret key |
-| `MAX_WORKERS` | `16` | Max concurrent image downloads/detections |
+| `VLM_BASE_URLS` | `http://localhost:8000/v1` | Comma-separated VLM endpoints for load balancing |
+| `VLM_MODEL` | `Qwen/Qwen3-VL-30B-A3B-Thinking` | VLM model name/path |
+| `VLM_TIMEOUT` | `120` | VLM request timeout (seconds) |
+| `MAX_WORKERS` | `16` | Max concurrent MinIO fetches |
+| `MAX_VLM_WORKERS` | `8` | Max concurrent VLM inference requests |
 
 ## Running
 
 ```bash
+# QR code detection
 uv run main.py
+
+# VLM attribute extraction
+uv run main.py vlm
+
+# Gradio web UI
+uv run app.py
 ```
 
-## DB schema
+## DB schemas
 
 ```sql
+-- QR detection results
 CREATE TABLE qrcode_results (
     obj_id BIGINT,
     img_path VARCHAR,
     qrcode_result VARCHAR,   -- semicolon-joined QR texts, or NULL if none found
     inserted_at TIMESTAMP,
     PRIMARY KEY (obj_id, img_path)
-)
+);
+
+-- VLM extraction results
+CREATE TABLE vlm_extraction_results (
+    obj_id              BIGINT,
+    img_path            VARCHAR,
+    result_json         VARCHAR,    -- full structured JSON from VLM
+    image_usable        BOOLEAN,
+    overall_confidence  VARCHAR,
+    container_type      VARCHAR,
+    primary_material    VARCHAR,
+    inserted_at         TIMESTAMP,
+    PRIMARY KEY (obj_id, img_path)
+);
 ```
 
-## Known behaviors
+## Performance notes
 
-- Images that cause `detectAndDecode` to exceed `DETECT_TIMEOUT` (10s) are skipped and logged as `SKIP detect timeout`
-- Large/complex images with grid-like textures are the main cause of slow detection
-- The WeChatQRCode super-resolution model adds overhead; `MAX_DIM=1536` resize cap mitigates this
-- DuckDB uses `INSERT OR IGNORE` so re-runs are safe (idempotent)
+- Images resized to max 1536px before VLM encoding (fewer tokens, faster inference)
+- Fetch and VLM stages use separate semaphores — fetching doesn't block VLM slots
+- VLM load balancer tracks in-flight requests per endpoint, routes to least-busy
+- DuckDB batch writes every 50 rows; uses `INSERT OR IGNORE` for idempotent re-runs
+- Failed VLM responses logged to `vlm_failed_responses.jsonl` for debugging

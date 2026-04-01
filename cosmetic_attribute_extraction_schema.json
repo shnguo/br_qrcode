@@ -1,0 +1,346 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "美妆商品属性提取 · 多模态模型输出 Schema",
+  "description": "LLM 对单张美妆商品图片输出的结构化属性信息，聚焦「外包装材质」与「产品本体材质」两大核心维度，兼顾内容物形态与信息可见性说明。当图片中无法判断某项信息时，使用专用枚举值 not_visible 表达不确定性，而非留空或猜测。",
+  "version": "1.0.0",
+
+  "type": "object",
+  "required": [
+    "image_id",
+    "outer_packaging",
+    "product_container",
+    "product_content",
+    "extraction_meta"
+  ],
+
+  "properties": {
+
+    "image_id": {
+      "type": "string",
+      "description": "图片唯一标识符，与文件名或业务编号对应，例如 '1748-Tiffany倾心女士淡香水_瓶子喷头-6-A'。"
+    },
+
+    "outer_packaging": {
+      "description": "外包装盒/套盒信息。指产品在零售状态下的外层包装（纸盒、礼盒、塑封等），不含产品容器本身。若该图片中未拍到外包装，或产品为裸装，则相应字段取 not_present 或 not_visible。",
+      "type": "object",
+      "required": ["present", "primary_material", "surface_finish"],
+      "properties": {
+
+        "present": {
+          "type": "string",
+          "enum": ["yes", "no", "not_visible"],
+          "description": "图片中是否存在外包装。yes=可见外包装，no=裸装/无外包装，not_visible=图片角度/裁剪无法判断。",
+          "enum_notes": {
+            "yes": "图片中可见外包装（如纸盒、礼盒）",
+            "no": "产品为裸装，确认无外包装",
+            "not_visible": "图片范围内无法判断是否有外包装"
+          }
+        },
+
+        "primary_material": {
+          "type": "string",
+          "description": "外包装主体材质。当 present≠yes 时取对应值。",
+          "enum": [
+            "paper_cardboard",
+            "plastic",
+            "metal",
+            "glass",
+            "wood",
+            "fabric",
+            "composite",
+            "not_present",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "paper_cardboard": "纸板/硬纸盒/瓦楞纸，最常见的外包装材质",
+            "plastic":         "塑料盒/吸塑/PVC 包装",
+            "metal":           "铁盒/马口铁礼盒",
+            "glass":           "玻璃罩/玻璃礼盒（较罕见）",
+            "wood":            "木质礼盒",
+            "fabric":          "布面礼盒/绒布袋/缎面盒",
+            "composite":       "多种材质组合（如纸板+金属封边）",
+            "not_present":     "对应 present=no，无外包装",
+            "not_visible":     "对应 present=not_visible，图中无法判断"
+          }
+        },
+
+        "surface_finish": {
+          "type": "string",
+          "description": "外包装表面工艺/视觉效果。",
+          "enum": [
+            "matte",
+            "glossy",
+            "frosted",
+            "foil_stamped",
+            "embossed",
+            "velvet",
+            "printed_paper",
+            "not_present",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "matte":         "哑光涂层，无反光",
+            "glossy":        "高光/亮面，有明显光泽",
+            "frosted":       "磨砂效果（玻璃纸/磨砂膜）",
+            "foil_stamped":  "烫金/烫银/镭射工艺",
+            "embossed":      "压纹/浮雕工艺",
+            "velvet":        "植绒/布面质感",
+            "printed_paper": "普通印刷纸面（无特殊工艺）",
+            "not_present":   "无外包装",
+            "not_visible":   "图中无法判断"
+          }
+        },
+
+        "secondary_material": {
+          "type": "string",
+          "description": "（可选）外包装辅材，仅在 primary_material=composite 时填写。",
+          "enum": [
+            "paper_cardboard",
+            "plastic",
+            "metal",
+            "glass",
+            "wood",
+            "fabric",
+            "ribbon",
+            "magnetic_closure",
+            "not_applicable"
+          ],
+          "enum_notes": {
+            "ribbon":          "织带/丝带",
+            "magnetic_closure":"磁吸扣件",
+            "not_applicable":  "非复合材质，此字段不适用"
+          }
+        },
+
+        "confidence": {
+          "type": "string",
+          "enum": ["high", "medium", "low"],
+          "description": "模型对外包装材质判断的置信程度。high=图片清晰可直接判读，medium=可合理推断，low=模糊/遮挡/仅局部可见。"
+        },
+
+        "notes": {
+          "type": "string",
+          "description": "（可选）补充说明，例如「仅可见外盒底面」「包装有明显塑封膜」。"
+        }
+      }
+    },
+
+    "product_container": {
+      "description": "产品容器本体信息。指直接盛放产品内容物的容器（瓶身、管身、粉盒、口红管等），不含外包装盒。",
+      "type": "object",
+      "required": ["primary_material", "surface_finish", "container_type"],
+      "properties": {
+
+        "container_type": {
+          "type": "string",
+          "description": "容器形态分类。",
+          "enum": [
+            "bottle",
+            "compact",
+            "tube",
+            "stick",
+            "jar",
+            "pump_bottle",
+            "spray_bottle",
+            "palette",
+            "pen_applicator",
+            "cushion_case",
+            "other",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "bottle":         "瓶装（无泵头），如精华瓶、香水瓶",
+            "compact":        "粉盒/气垫盒，翻盖扁盒",
+            "tube":           "软管/硬管，如唇釉管、护肤管",
+            "stick":          "棒状/子弹头，如口红、遮瑕棒",
+            "jar":            "广口罐，如面霜罐",
+            "pump_bottle":    "按压泵瓶，如乳液瓶",
+            "spray_bottle":   "喷雾瓶，如香水、喷雾定妆",
+            "palette":        "多格调色盘，如眼影盘",
+            "pen_applicator": "笔型涂抹器，如眼线笔",
+            "cushion_case":   "气垫盒专指（含内胆海绵）",
+            "other":          "其他形态",
+            "not_visible":    "图片中无法判断容器形态"
+          }
+        },
+
+        "primary_material": {
+          "type": "string",
+          "description": "容器主体材质。",
+          "enum": [
+            "plastic",
+            "glass",
+            "metal",
+            "paper_cardboard",
+            "wood",
+            "ceramic",
+            "rubber_silicone",
+            "composite",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "plastic":        "塑料（ABS/PP/AS等），最常见的容器材质",
+            "glass":          "玻璃，常见于香水瓶、精华瓶",
+            "metal":          "金属（铝/铁/锌合金），如口红管、粉盒",
+            "paper_cardboard":"纸质容器，较少见，多为环保系列",
+            "wood":           "木质容器或木质部件",
+            "ceramic":        "陶瓷，常见于高端面霜罐",
+            "rubber_silicone":"橡胶/硅胶，常用于软管或密封件",
+            "composite":      "多种材质（如玻璃瓶身+金属瓶盖）",
+            "not_visible":    "图中无法判断"
+          }
+        },
+
+        "surface_finish": {
+          "type": "string",
+          "description": "容器主体表面工艺/视觉效果。",
+          "enum": [
+            "matte",
+            "glossy",
+            "mirror",
+            "frosted",
+            "foil_stamped",
+            "embossed",
+            "velvet",
+            "brushed_metal",
+            "electroplated",
+            "transparent",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "matte":          "哑光涂层，如磨砂塑料、哑光金属",
+            "glossy":         "高光亮面，如高光塑料/烤漆",
+            "mirror":         "镜面反光（金属或镀铬），强反光",
+            "frosted":        "磨砂/雾面玻璃或塑料（半透明磨砂）",
+            "foil_stamped":   "烫金/烫银/电化铝工艺",
+            "embossed":       "压纹/浮雕，有立体纹理",
+            "velvet":         "植绒/丝绒质感",
+            "brushed_metal":  "拉丝金属，有细纹理无强反光",
+            "electroplated":  "电镀光亮金属感（如镀铬、镀金）",
+            "transparent":    "透明/半透明容器（可见内容物）",
+            "not_visible":    "图中无法判断"
+          }
+        },
+
+        "secondary_material": {
+          "type": "string",
+          "description": "（可选）容器辅材，仅在 primary_material=composite 时填写，描述非主体部件材质（如瓶盖、装饰件）。",
+          "enum": [
+            "plastic",
+            "glass",
+            "metal",
+            "wood",
+            "rubber_silicone",
+            "fabric",
+            "not_applicable"
+          ],
+          "enum_notes": {
+            "not_applicable": "非复合材质，此字段不适用"
+          }
+        },
+
+        "confidence": {
+          "type": "string",
+          "enum": ["high", "medium", "low"],
+          "description": "模型对容器材质判断的置信程度。high=清晰可判，medium=可合理推断，low=遮挡或仅局部可见。"
+        },
+
+        "notes": {
+          "type": "string",
+          "description": "（可选）补充说明，例如「瓶身玻璃，喷头为塑料」「带硅胶防滑底」。"
+        }
+      }
+    },
+
+    "product_content": {
+      "description": "产品内容物形态信息。若容器不透明且未开盖，内容物通常不可见，应取 not_visible。",
+      "type": "object",
+      "required": ["texture_type"],
+      "properties": {
+
+        "texture_type": {
+          "type": "string",
+          "description": "内容物的物态/质地类型。",
+          "enum": [
+            "loose_powder",
+            "pressed_powder",
+            "liquid",
+            "lotion_cream",
+            "paste_balm",
+            "solid_stick",
+            "gel",
+            "cushion_soaked",
+            "wax",
+            "not_visible"
+          ],
+          "enum_notes": {
+            "loose_powder":   "散粉/蜜粉，流动性粉末",
+            "pressed_powder": "压缩粉/定妆粉，固化成块",
+            "liquid":         "液体（水状，如爽肤水、香水、粉底液）",
+            "lotion_cream":   "乳液/乳霜，半流动质地",
+            "paste_balm":     "膏状/唇膏状，较稠厚",
+            "solid_stick":    "固体棒状（口红子弹头、眉笔芯等）",
+            "gel":            "凝胶，半透明胶质",
+            "cushion_soaked": "气垫海绵，液体浸润",
+            "wax":            "蜡质（如睫毛膏、发蜡）",
+            "not_visible":    "内容物不可见（不透明容器/未开盖）"
+          }
+        },
+
+        "color_visible": {
+          "type": "string",
+          "enum": ["yes", "no", "partial"],
+          "description": "内容物颜色是否可见。yes=完整可见，partial=局部可见，no=不可见（not_visible 时通常为 no）。"
+        },
+
+        "confidence": {
+          "type": "string",
+          "enum": ["high", "medium", "low"],
+          "description": "模型对内容物形态判断的置信程度。"
+        }
+      }
+    },
+
+    "extraction_meta": {
+      "description": "本次提取的整体质量与可用性元信息，供下游数据清洗和质量控制使用。",
+      "type": "object",
+      "required": ["overall_confidence", "image_usable"],
+      "properties": {
+
+        "image_usable": {
+          "type": "boolean",
+          "description": "图片是否包含足够信息用于属性提取。false 时表示图片严重模糊/遮挡/与商品无关，建议人工复核或重拍。"
+        },
+
+        "overall_confidence": {
+          "type": "string",
+          "enum": ["high", "medium", "low"],
+          "description": "对本次所有字段提取结果的整体置信评级。"
+        },
+
+        "information_gaps": {
+          "type": "array",
+          "description": "本次无法从图片中确认的属性列表（对应有 not_visible 值的字段路径），方便下游系统决定是否补拍。",
+          "items": {
+            "type": "string",
+            "enum": [
+              "outer_packaging.present",
+              "outer_packaging.primary_material",
+              "outer_packaging.surface_finish",
+              "product_container.primary_material",
+              "product_container.surface_finish",
+              "product_container.container_type",
+              "product_content.texture_type"
+            ]
+          },
+          "example": ["outer_packaging.present", "product_content.texture_type"]
+        },
+
+        "model_notes": {
+          "type": "string",
+          "description": "（可选）模型对本图片的自由文字说明，如「图片仅展示底部，瓶身材质根据底面反光推断为玻璃」。"
+        }
+      }
+    }
+  }
+}

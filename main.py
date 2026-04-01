@@ -1,85 +1,29 @@
 import asyncio
+import json
 import logging
-import os
-import threading
 from datetime import datetime, timezone
 
 import cv2
 import duckdb
 import numpy as np
-import pandas as pd
-from dotenv import load_dotenv
-from miniopy_async import Minio
-from rich.logging import RichHandler
 from rich.progress import Progress, SpinnerColumn, TimeElapsedColumn
 
-load_dotenv()
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(message)s",
-    handlers=[RichHandler(show_path=False)],
+from core.config import (
+    BUCKET, DB_BATCH_SIZE, DETECT_TIMEOUT, FETCH_TIMEOUT,
+    MAX_VLM_WORKERS, MAX_WORKERS, VLM_BASE_URLS, VLM_MODEL, VLM_TIMEOUT,
 )
-logger = logging.getLogger(__name__)
+from core.data import create_minio_client, load_csv_work_items
+from core.qrcode import detect_qrcode
+from core.vlm import build_system_prompt, encode_image_bytes, parse_vlm_response
 
-MINIO_ADDRESS = os.getenv("MINIO_ADDRESS", "").replace("http://", "").replace("https://", "")
-MINIO_ACCESSKEY = os.getenv("MINIO_ACCESSKEY")
-MINIO_SECRETKEY = os.getenv("MINIO_SECRETKEY")
-BUCKET = "cosmetics-data"
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "16"))
-DB_BATCH_SIZE = 500
-FETCH_TIMEOUT = 3
-DETECT_TIMEOUT = 10
+from miniopy_async import Minio
+from openai import AsyncOpenAI
 
-DETECTOR_PROTOS = (
-    "models/detect.prototxt", "models/detect.caffemodel",
-    "models/sr.prototxt", "models/sr.caffemodel",
-)
-
-# Per-thread detectors for asyncio.to_thread's default executor
-_thread_local = threading.local()
-
-MAX_DIM = 1536
-
-def detect_qrcode(img):
-    """CPU-bound QR detection — runs in executor thread."""
-    if not hasattr(_thread_local, "detector"):
-        _thread_local.detector = cv2.wechat_qrcode_WeChatQRCode(*DETECTOR_PROTOS)
-    h, w = img.shape[:2]
-    if max(h, w) > MAX_DIM:
-        scale = MAX_DIM / max(h, w)
-        img = cv2.resize(img, (int(w * scale), int(h * scale)))
-    decoded_texts, _ = _thread_local.detector.detectAndDecode(img)
-    return decoded_texts
-
-
-con = duckdb.connect("qrcode_results.db")
-con.execute("""
-    CREATE TABLE IF NOT EXISTS qrcode_results (
-        obj_id BIGINT,
-        img_path VARCHAR,
-        qrcode_result VARCHAR,
-        inserted_at TIMESTAMP,
-        PRIMARY KEY (obj_id, img_path)
-    )
-""")
-
-processed = set(
-    row[0] for row in con.execute("SELECT img_path FROM qrcode_results").fetchall()
-)
-logger.info("Already processed: %d images", len(processed))
-
-
-def flush_batch(rows: list[tuple]):
-    if not rows:
-        return
-    con.executemany(
-        "INSERT OR IGNORE INTO qrcode_results VALUES (?, ?, ?, ?)", rows
-    )
+logger = logging.getLogger("br_qrcode")
 
 
 async def process_image(
-    client: Minio, semaphore: asyncio.Semaphore, obj_id: int, img_path: str
+    client: Minio, semaphore: asyncio.Semaphore, obj_id: int, img_path: str,
 ) -> tuple | None:
     async with semaphore:
         try:
@@ -121,25 +65,31 @@ async def process_image(
 
 
 async def main():
-    client = Minio(
-        MINIO_ADDRESS,
-        access_key=MINIO_ACCESSKEY,
-        secret_key=MINIO_SECRETKEY,
-        secure=False,
+    con = duckdb.connect("qrcode_results.db")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS qrcode_results (
+            obj_id BIGINT,
+            img_path VARCHAR,
+            qrcode_result VARCHAR,
+            inserted_at TIMESTAMP,
+            PRIMARY KEY (obj_id, img_path)
+        )
+    """)
+
+    processed = set(
+        row[0] for row in con.execute("SELECT img_path FROM qrcode_results").fetchall()
     )
+    logger.info("Already processed: %d images", len(processed))
 
-    csv_files = [os.path.join("data_source", f) for f in os.listdir("data_source") if f.endswith(".csv")]
-    df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
-    logger.info("Loaded %d rows from %d CSV files", len(df), len(csv_files))
+    def flush_batch(rows: list[tuple]):
+        if not rows:
+            return
+        con.executemany(
+            "INSERT OR IGNORE INTO qrcode_results VALUES (?, ?, ?, ?)", rows
+        )
 
-    work_items = []
-    for _, row in df.iterrows():
-        obj_id = row["obj_id"]
-        for img_path in str(row["img_path_list"]).split(";"):
-            img_path = img_path.strip()
-            if img_path and img_path not in processed:
-                work_items.append((obj_id, img_path))
-
+    client = create_minio_client()
+    work_items = load_csv_work_items(processed)
     logger.info("Images to process: %d", len(work_items))
 
     semaphore = asyncio.Semaphore(MAX_WORKERS)
@@ -174,4 +124,232 @@ async def main():
     logger.info("Done.")
 
 
-asyncio.run(main())
+## ── VLM cosmetic attribute extraction ────────────────────────────────
+
+
+class VLMLoadBalancer:
+    """Least-connections load balancer for VLM endpoints."""
+
+    def __init__(self, base_urls: list[str]):
+        self._clients = [
+            AsyncOpenAI(base_url=url, api_key="not-needed") for url in base_urls
+        ]
+        self._inflight = [0] * len(self._clients)
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> tuple[int, AsyncOpenAI]:
+        async with self._lock:
+            idx = min(range(len(self._inflight)), key=lambda i: self._inflight[i])
+            self._inflight[idx] += 1
+            return idx, self._clients[idx]
+
+    async def release(self, idx: int):
+        async with self._lock:
+            self._inflight[idx] -= 1
+
+    def stats(self) -> list[int]:
+        return list(self._inflight)
+
+
+async def fetch_and_encode(
+    minio_client: Minio, fetch_semaphore: asyncio.Semaphore,
+    obj_id: int, img_path: str,
+) -> tuple[int, str, str] | None:
+    """Fetch image from MinIO and encode to data URL (no VLM semaphore needed)."""
+    async with fetch_semaphore:
+        try:
+            response = await asyncio.wait_for(
+                minio_client.get_object(BUCKET, img_path), timeout=FETCH_TIMEOUT
+            )
+            try:
+                img_data = await asyncio.wait_for(response.read(), timeout=FETCH_TIMEOUT)
+            finally:
+                response.close()
+        except TimeoutError:
+            logger.warning("SKIP fetch timeout  obj_id=%s path=%s", obj_id, img_path)
+            return None
+        except Exception as e:
+            logger.warning("SKIP fetch error  obj_id=%s path=%s error=%s", obj_id, img_path, e)
+            return None
+
+        data_url = await asyncio.to_thread(encode_image_bytes, img_data, img_path)
+        return obj_id, img_path, data_url
+
+
+async def call_vlm(
+    lb: VLMLoadBalancer,
+    semaphore: asyncio.Semaphore,
+    system_prompt: str,
+    schema: dict,
+    obj_id: int,
+    img_path: str,
+    data_url: str,
+) -> tuple | None:
+    """Send a prepared image to VLM using least-connections routing."""
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text", "text": f"Analyze this cosmetic product image and extract attributes. image_id: {img_path}"},
+        ]},
+    ]
+
+    async with semaphore:
+        idx, client = await lb.acquire()
+        try:
+            completion = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=VLM_MODEL,
+                    messages=messages,
+                    max_tokens=8096,
+                    temperature=0.1,
+                    extra_body={"guided_json": schema},
+                ),
+                timeout=VLM_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning("SKIP vlm timeout  obj_id=%s path=%s", obj_id, img_path)
+            return None
+        except Exception as e:
+            logger.warning("SKIP vlm error  obj_id=%s path=%s error=%s", obj_id, img_path, e)
+            return None
+        finally:
+            await lb.release(idx)
+
+    raw_text = completion.choices[0].message.content or ""
+    result = parse_vlm_response(raw_text)
+
+    if result is None:
+        logger.warning("SKIP no valid json  obj_id=%s path=%s raw=%s", obj_id, img_path, raw_text[:200])
+        with open("vlm_failed_responses.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "obj_id": obj_id, "img_path": img_path,
+                "raw_text": raw_text,
+            }, ensure_ascii=False) + "\n")
+        return None
+
+    meta = result.get("extraction_meta", {})
+    container = result.get("product_container", {})
+
+    logger.info(
+        "VLM done  obj_id=%s path=%s confidence=%s",
+        obj_id, img_path, meta.get("overall_confidence"),
+    )
+
+    return (
+        obj_id,
+        img_path,
+        json.dumps(result, ensure_ascii=False),
+        meta.get("image_usable"),
+        meta.get("overall_confidence"),
+        container.get("container_type"),
+        container.get("primary_material"),
+        datetime.now(timezone.utc),
+    )
+
+
+async def process_image_vlm(
+    minio_client: Minio,
+    fetch_semaphore: asyncio.Semaphore,
+    lb: VLMLoadBalancer,
+    vlm_semaphore: asyncio.Semaphore,
+    system_prompt: str,
+    schema: dict,
+    obj_id: int,
+    img_path: str,
+) -> tuple | None:
+    """Fetch, encode, then call VLM — fetch/encode runs outside the VLM semaphore."""
+    fetched = await fetch_and_encode(minio_client, fetch_semaphore, obj_id, img_path)
+    if fetched is None:
+        return None
+    _, _, data_url = fetched
+    return await call_vlm(lb, vlm_semaphore, system_prompt, schema, obj_id, img_path, data_url)
+
+
+async def main_vlm():
+    # Load schema and examples
+    with open("cosmetic_attribute_extraction_schema.json") as f:
+        schema = json.load(f)
+    with open("cosmetic_attribute_extraction_example.json") as f:
+        examples = json.load(f)["examples"]
+
+    system_prompt = build_system_prompt(schema, examples)
+
+    # Clients
+    minio_client = create_minio_client()
+    lb = VLMLoadBalancer(VLM_BASE_URLS)
+    logger.info("VLM endpoints: %s", VLM_BASE_URLS)
+
+    # Database
+    vlm_con = duckdb.connect("vlm_results.db")
+    vlm_con.execute("""
+        CREATE TABLE IF NOT EXISTS vlm_extraction_results (
+            obj_id              BIGINT,
+            img_path            VARCHAR,
+            result_json         VARCHAR,
+            image_usable        BOOLEAN,
+            overall_confidence  VARCHAR,
+            container_type      VARCHAR,
+            primary_material    VARCHAR,
+            inserted_at         TIMESTAMP,
+            PRIMARY KEY (obj_id, img_path)
+        )
+    """)
+
+    processed = set(
+        row[0] for row in vlm_con.execute("SELECT img_path FROM vlm_extraction_results").fetchall()
+    )
+    logger.info("Already processed (VLM): %d images", len(processed))
+
+    def flush_vlm_batch(rows: list[tuple]):
+        if not rows:
+            return
+        vlm_con.executemany(
+            "INSERT OR IGNORE INTO vlm_extraction_results VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows
+        )
+
+    work_items = load_csv_work_items(processed)
+    logger.info("Images to process (VLM): %d", len(work_items))
+
+    fetch_semaphore = asyncio.Semaphore(MAX_WORKERS)
+    vlm_semaphore = asyncio.Semaphore(MAX_VLM_WORKERS)
+    batch: list[tuple] = []
+
+    with Progress(SpinnerColumn(), *Progress.get_default_columns(), TimeElapsedColumn()) as progress:
+        ptask = progress.add_task("VLM Extraction", total=len(work_items))
+
+        tasks = [
+            process_image_vlm(minio_client, fetch_semaphore, lb, vlm_semaphore, system_prompt, schema, oid, path)
+            for oid, path in work_items
+        ]
+
+        for coro in asyncio.as_completed(tasks):
+            try:
+                result = await asyncio.wait_for(coro, timeout=VLM_TIMEOUT + 30)
+            except TimeoutError:
+                logger.warning("SKIP outer timeout")
+                progress.advance(ptask)
+                continue
+            except Exception as e:
+                logger.warning("SKIP error: %s", e)
+                progress.advance(ptask)
+                continue
+            if result is not None:
+                batch.append(result)
+                if len(batch) >= DB_BATCH_SIZE:
+                    flush_vlm_batch(batch)
+                    batch.clear()
+            progress.advance(ptask)
+
+    flush_vlm_batch(batch)
+    await minio_client.close_session()
+    vlm_con.close()
+    logger.info("VLM extraction done.")
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "vlm":
+        asyncio.run(main_vlm())
+    else:
+        asyncio.run(main())
